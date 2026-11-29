@@ -1,21 +1,17 @@
-from volatility3.framework import interfaces, renderers, constants
+from volatility3.framework import interfaces, renderers, constants, objects, exceptions
 from volatility3.framework.configuration import requirements
 from volatility3.framework.symbols.linux.utilities import modules as linux_utilities_modules
-
 from volatility3.framework.objects import utility
+
+import logging
 import struct
+from pathlib import Path
 
-MOD_MEM_TYPE = [
-	"MOD_TEXT",
-	"MOD_DATA",
-	"MOD_RODATA",
-	"MOD_RO_AFTER_INIT",
-	"MOD_INIT_TEXT",
-	"MOD_INIT_DATA",
-	"MOD_INIT_RODATA"
-]
+FTRACE_OPS_FL_ENABLED = 1 << 0
 
-class ModulesVmalloc(interfaces.plugins.PluginInterface):
+vollog = logging.getLogger(__name__)
+
+class ExecmemScan(interfaces.plugins.PluginInterface):
 
     _required_framework_version = (2, 28, 0)
 
@@ -31,6 +27,11 @@ class ModulesVmalloc(interfaces.plugins.PluginInterface):
             name="dump-dir",
             description="Directory to dump suspicious memory pages",
             optional=True
+            ),
+            requirements.StringRequirement(
+            name="report-path",
+            description="Directory to dump suspicious memory pages",
+            optional=True
             )
         ]
 
@@ -39,14 +40,7 @@ class ModulesVmalloc(interfaces.plugins.PluginInterface):
         with open(f"{dump_dir}/page_{page_addr:x}.bin", "wb") as f:
             f.write(data)
 
-    def get_execmem_areas(self, kernel, layer, symtab):
-        """
-        Retrieves the virtual memory areas (vmap_va) allocated through
-        execmem_alloc by traversing the kernel's execmem allocation structures.
-    
-        Returns:
-        List of vmap_va ranges corresponding to execmem_alloc allocations.
-        """
+    def vmap_enum(self, kernel, layer, symtab, execmem_areas):
         
         # Get execmem_alloc() memory range
         execmem_sym = kernel.get_symbol("execmem_alloc")
@@ -77,21 +71,27 @@ class ModulesVmalloc(interfaces.plugins.PluginInterface):
             symbol_type = f"{symtab}{constants.BANG}vmap_area"
             for va in areas_head.to_list(symbol_type=symbol_type, member="list"):
                 if va.vm and (execmem_start <= va.vm.caller <= execmem_end):
-                    yield (va.va_start,va.va_end)
+                    size = va.va_end - va.va_start
+                    flags = va.vm.flags
+                    entry, *_ = layer._translate_entry(va.va_start)
+                    writable = bool(entry & (1 << 1))
+
+                    if (size == 0x201000 and flags == 0x402 and not writable):
+                        execmem_areas["TEXT"] += [(va.va_start,va.va_end)]
+
+                    elif (size == 0x201000 and flags == 0x102 and not writable):
+                        execmem_areas["BPF"] += [(va.va_start,va.va_end)]
+
+                    elif (size != 0x201000 and flags == 0x102 and writable):
+                        execmem_areas["MOD_DATA"] += [(va.va_start,va.va_end)]
+
+                    elif (size != 0x201000 and flags == 0x102 and not writable):
+                        execmem_areas["MOD_RODATA"] += [(va.va_start,va.va_end)]
+
+        return
 
 
-    def analyze_modules(self, kernel, layer):
-        """
-        Retrieves the virtual memory ranges of all sections belonging to
-        currently loaded kernel modules, along with the total number of loaded modules.
-        
-        Returns:
-            - List of memory ranges for all module sections.
-            - Total number of loaded modules.
-        """
-
-        module_ranges = []
-        module_count  = 0
+    def module_enum(self, kernel, layer, module_info):
 
         # Retrieve the modules iterator
         modules_list = linux_utilities_modules.Modules.list_modules(
@@ -100,36 +100,147 @@ class ModulesVmalloc(interfaces.plugins.PluginInterface):
         )
 
         for module in modules_list:
-            module_count += 1
+            module_info["names"] += [objects.utility.array_to_string(module.name)]
             try:
-                mod_mem_dict = dict.fromkeys(MOD_MEM_TYPE, (0, 0))
-                # Iterate over module sections
-                for i in range(len(MOD_MEM_TYPE)): 
+                # Iterate over module memory sections
+                for i in range(7): 
                     mod_mem_entry = module.mem[i]
-                    mem_type = MOD_MEM_TYPE[i]
                     mem_base = layer.canonicalize(int(mod_mem_entry.base))
                     mem_size = mod_mem_entry.size
 
                     if mem_base == 0 or mem_size == 0:
                         continue
 
-                    mod_mem_dict[mem_type] = (mem_base, mem_base + mem_size)
-                module_ranges += [mod_mem_dict]
+                    module_info["ranges"] += [(mem_base, mem_base + mem_size)]
 
             except (AttributeError, ValueError):
                 continue
 
-        return module_ranges, module_count
+        return
 
-    def analyze_kprobe(self, kernel, layer, symtab):
-        """
-        Retrieves the base addresses of memory pages allocated for kprobes
-        and the total number of active kprobes.
+    def ftrace_enum(self, kernel, layer, ftrace_functions_info, ftrace_ops_info):
 
-        Returns:
-            - List of base addresses of kprobe memory pages.
-            - Total number of active kprobes.
-        """
+        def add_ftrace_ops(kernel, layer, ftrace_ops_info, ftrace_ops):
+
+            traced_ips = []
+            traces_all = False
+
+            func_hash = ftrace_ops.func_hash
+            filter_hash_ptr = func_hash.filter_hash
+            notrace_hash_ptr = func_hash.notrace_hash
+            if filter_hash_ptr and notrace_hash_ptr:
+                try:
+                    filter_hash = filter_hash_ptr.dereference()
+                    # Ensure notrace_hash is also readable (mirrors `if (filter_hash && notrace_hash)`)
+                    _ = notrace_hash_ptr.dereference()
+
+                    is_enabled = bool(ftrace_ops.flags & FTRACE_OPS_FL_ENABLED)
+                    traces_all = is_enabled and (filter_hash.count == 0)
+                except exceptions.InvalidAddressException:
+                    traces_all = False
+
+            if ftrace_ops.trampoline_size > 0:
+                filter_hash_addr = layer.canonicalize(int(ftrace_ops.func_hash.filter_hash))
+                ftrace_hash = kernel.object(
+                    "ftrace_hash",
+                    offset=filter_hash_addr,
+                    absolute=True
+                )
+                num_buckets = 1 << int(ftrace_hash.size_bits)
+                buckets_addr = layer.canonicalize(int(ftrace_hash.buckets))
+                bucket_size = kernel.get_type("hlist_head").size
+                hlist_offset = kernel.get_type("ftrace_func_entry").relative_child_offset("hlist")
+                for i in range(num_buckets):
+                    head = kernel.object(
+                        "hlist_head",
+                        offset=buckets_addr + (bucket_size * i),
+                        absolute=True
+                    )
+                    node_ptr = int(head.first)
+                    while node_ptr != 0:
+                        node_addr = layer.canonicalize(node_ptr)
+                        entry = kernel.object(
+                            "ftrace_func_entry",
+                            offset=node_addr - hlist_offset,
+                            absolute=True
+                        )
+                        traced_ips += [entry.ip]
+
+                        node = kernel.object("hlist_node", offset=node_addr, absolute=True)
+                        node_ptr = int(node.next)
+
+            ops = {
+                "address":         ftrace_ops,
+                "callback":        ftrace_ops.func,
+                "trampoline":      ftrace_ops.trampoline,
+                "trampoline_size": ftrace_ops.trampoline_size,
+                "direct_call":     ftrace_ops.direct_call,
+                "flags":           ftrace_ops.flags,
+                "traces_all":      traces_all,
+                "traced_ips":      traced_ips
+            }
+            is_duplicate = any(
+                all(existing_op[k] == v for k, v in ops.items() if k != "address")
+                for existing_op in ftrace_ops_info
+            )
+            if not is_duplicate:
+                ftrace_ops_info += [ops]
+
+
+        # 1. Get all ftrace_ops from ftrace_ops_list
+        current_ops = kernel.object_from_symbol("ftrace_ops_list")
+        ftrace_list_end = kernel.object_from_symbol("ftrace_list_end")
+
+        if current_ops.next != ftrace_list_end.vol.offset:
+            while current_ops != 0:
+                add_ftrace_ops(kernel, layer, ftrace_ops_info, current_ops)
+                current_ops = current_ops.next
+
+        # 2. Get all ftrace_ops from ftrace_ops_trampoline_list
+        trampoline_list_sym = kernel.get_symbol("ftrace_ops_trampoline_list")
+        trampoline_list_head = kernel.object(
+            object_type="list_head",
+            offset=trampoline_list_sym.address,
+        )
+        ftrace_ops_type_name = f"{kernel.symbol_table_name}!ftrace_ops"
+        try:
+            for ftrace_ops in trampoline_list_head.to_list(
+                    symbol_type=ftrace_ops_type_name,
+                    member="list",
+            ):
+                add_ftrace_ops(kernel, layer, ftrace_ops_info, ftrace_ops)
+        except exceptions.InvalidAddressException:
+            pass
+
+        # 3. Populate ftrace_functions_info
+        for ftrace_ops in ftrace_ops_info:
+            for ip in ftrace_ops['traced_ips']:
+                if any(tf.get("ip") == ip for tf in ftrace_functions_info):
+                    continue
+
+                isf_ip = ip & 0xFFFFFFFFFFFF
+                matches = self.context.symbol_space.get_symbols_by_location(
+                    offset=isf_ip,
+                    size=0,
+                    table_name=kernel.symbol_table_name,
+                )
+                symbols = [match.split("!", 1)[-1] for match in list(matches)]
+                if len(symbols) == 0:
+                    symbol = "UNKNOWN"
+                elif len(symbols) == 1:
+                    symbol = symbols[0]
+                elif len(symbols) > 1:
+                    symbol = '|'.join(symbols)
+
+                traced_function = {
+                    "ip": ip,
+                    "name": symbol
+                }
+                ftrace_functions_info += [traced_function]
+
+        return
+
+    def kprobe_enum(self, kernel, layer, symtab):
 
         kprobe_pages = []
         kprobe_count = 0
@@ -159,91 +270,7 @@ class ModulesVmalloc(interfaces.plugins.PluginInterface):
 
         return kprobe_pages, kprobe_count
 
-    def analyze_ftrace(self, kernel, layer):
-        """
-        Analyzes ftrace structures to identify memory ranges used by ftrace
-        trampolines, count the functions currently being traced, and identify
-        hidden traced functions.
-        
-        Returns:
-            - List of memory ranges used by ftrace trampolines.
-            - Total number of traced functions.
-            - Total number of hidden traced functions.
-        """
-
-        ftrace_ranges   = []
-        ftrace_count    = 0
-        traced_funcs    = []
-        extra_artifacts = []
-
-        current_ftrace_ops = kernel.object_from_symbol("ftrace_ops_list")
-        ftrace_list_end = kernel.object_from_symbol("ftrace_list_end")
-
-        if current_ftrace_ops.next != ftrace_list_end.vol.offset:
-            while current_ftrace_ops != 0:
-
-                tramp_addr = current_ftrace_ops.trampoline
-                tramp_size = current_ftrace_ops.trampoline_size
-
-                if tramp_size > 0:
-                    filter_hash_addr = layer.canonicalize(int(current_ftrace_ops.func_hash.filter_hash))
-                    ftrace_hash = kernel.object(
-                        "ftrace_hash",
-                        offset=filter_hash_addr,
-                        absolute=True
-                    )
-                    num_buckets = 1 << int(ftrace_hash.size_bits)
-                    buckets_addr = layer.canonicalize(int(ftrace_hash.buckets))
-                    bucket_size = kernel.get_type("hlist_head").size
-                    hlist_offset = kernel.get_type("ftrace_func_entry").relative_child_offset("hlist")
-                    for i in range(num_buckets):
-                        head = kernel.object(
-                            "hlist_head",
-                            offset=buckets_addr + (bucket_size * i),
-                            absolute=True
-                        )
-                        node_ptr = int(head.first)
-                        while node_ptr != 0:
-                            node_addr = layer.canonicalize(node_ptr)
-                            entry = kernel.object(
-                                "ftrace_func_entry",
-                                offset=node_addr - hlist_offset,
-                                absolute=True
-                            )
-                            traced_funcs += [entry.ip]
-
-                            node = kernel.object("hlist_node", offset=node_addr, absolute=True)
-                            node_ptr = int(node.next)
-
-
-                    ftrace_ranges += [(tramp_addr, tramp_addr + tramp_size)]
-                    ftrace_count += 1
-
-                current_ftrace_ops = current_ftrace_ops.next
-
-        if len(traced_funcs) > 0:
-            current_ftrace_page = kernel.object_from_symbol("ftrace_pages_start")
-            dyn_ftrace_size = kernel.get_type("dyn_ftrace").size
-            while current_ftrace_page != 0:
-                for dyn_ftrace_base in range(current_ftrace_page.records, current_ftrace_page.records + (current_ftrace_page.index * dyn_ftrace_size), dyn_ftrace_size):
-                    data = layer.read(dyn_ftrace_base, 0x10)
-                    ip, flags = struct.unpack("<QQ", data)
-                    if ip in traced_funcs and (flags & 1) == 0:
-                        extra_artifacts += [("hidden ftrace on function", hex(ip))]
-
-                current_ftrace_page = current_ftrace_page.next
-
-        return ftrace_ranges, ftrace_count, extra_artifacts
-
-    def analyze_bpf(self, kernel, layer):
-        """
-        Analyzes BPF structures to identify memory ranges occupied by BPF
-        programs and count the currently loaded BPF programs.
-
-        Returns:
-            - List of memory ranges used by BPF programs.
-            - Total number of BPF programs.
-        """
+    def bpf_enum(self, kernel, layer):
 
         bpf_prog_addresses = []
         bpf_prog_count     = 0
@@ -272,88 +299,114 @@ class ModulesVmalloc(interfaces.plugins.PluginInterface):
             bpf_prog_count += 1
 
         return bpf_prog_addresses, bpf_prog_count
-    
-    def execmem_scan(self, kernel, layer, symtab):
-        """
-        Scans memory areas allocated through execmem_alloc to identify pages
-        belonging to legitimate kernel components.
 
-        Enumerates busy execmem areas and iterates over their memory pages,
-        classifying each page into one of the following categories:
-            - Module: Pages belonging to loaded kernel modules.
-            - Ftrace: Pages used by ftrace trampolines.
-            - Kprobe: Pages allocated for kprobes.
-            - BPF: Pages containing BPF programs.
-            - Suspicious: Pages that cannot be associated with any of the
-              previously identified categories.
-        
-        Pages classified as suspicious are dumped to disk for further
-        forensic analysis.
-        """
-        
-        suspicious_areas = {}
-        extra_artifacts  = {}
-        suspicious_page_count = 0
-        
-        mod_ranges, mod_count = self.analyze_modules(kernel, layer)
-        kprobe_pages, kprobe_count = self.analyze_kprobe(kernel, layer, symtab)
-        ftrace_ranges, ftrace_count, extra_artifacts["ftrace"] = self.analyze_ftrace(kernel, layer)
-        bpf_prog_addresses, bpf_prog_count = self.analyze_bpf(kernel, layer)
+    def es_classify(self, layer, execmem_areas, module_info, ftrace_ops_info, suspicious_pages):
 
-        execmem_areas = self.get_execmem_areas(kernel, layer, symtab)
+        # classify TEXT areas
+        for area in execmem_areas["TEXT"]:
+            for page in range(area[0], area[1], 0x1000):
 
-        # Remove bpf areas
-        execmem_areas = [
-                area for area in execmem_areas
-                if not any(area[0] <= addr < area[1] for addr in set(bpf_prog_addresses))
-        ]
-
-        for area in execmem_areas:
-            for addr in range(area[0], area[1] - 0x1000, 0x1000):
-                if b'\xcc' * 0x1000 == layer.read(addr, 0x1000):
+                # invalid page
+                if not layer.is_valid(page, length=0x1000):
                     continue
-                elif any(addr == kprobe_page for kprobe_page in kprobe_pages):
+
+                # belongs to module
+                if any(page in range(r[0], r[1]) for r in module_info["ranges"]):
                     continue
-                elif any(ftrace_range[0] <= addr <= ftrace_range[1] for ftrace_range in ftrace_ranges):
+
+                # belongs to ftrace
+                if any(
+                    (page <= op["callback"] < (page+0x1000))
+                    or (page <= op["direct_call"] < (page+0x1000))
+                    or (page < op["trampoline"] + op["trampoline_size"] and op["trampoline"] < (page+0x1000))
+                    for op in ftrace_ops_info
+                ):
                     continue
-                else:
-                    matched_t = None
-                    for mod_range in mod_ranges:
-                        matched_t = next(
-                            (t for t in MOD_MEM_TYPE if mod_range[t][0] <= addr < mod_range[t][1]),
-                            None
-                        )
-                        if matched_t is not None:
-                            break
-                    if matched_t is not None:
-                        continue
 
-                if area not in suspicious_areas:
-                    suspicious_areas[area] = []
-                suspicious_areas[area] += [addr]
+                # full of 0xCC
+                if layer.read(page, 0x1000) == b"\xcc" * 0x1000:
+                    continue
 
-        suspicious_page_count = sum(len(v) for v in suspicious_areas.values())
+                suspicious_pages["TEXT"] += [page]
+                suspicious_pages["count"] += 1
+            continue
 
-        objects = ["module", "bpf_prog", "kprobe", "ftrace", "suspicious pages"]
-        counts  = [mod_count, bpf_prog_count, kprobe_count, ftrace_count, suspicious_page_count]
+        # classify BPF areas
+        for area in execmem_areas["BPF"]:
+            # TBD
+            break
 
-        for count, obj in zip(counts, objects,):
-            yield [0, str(count), obj]
+        # classify MOD_DATA areas
+        for area in execmem_areas["MOD_DATA"]:
+            for page in range(area[0], area[1], 0x1000):
+                # invalid page
+                if not layer.is_valid(page, length=0x1000):
+                    continue
+                if all(page not in range(r[0], r[1]) for r in module_info["ranges"]):
+                    suspicious_pages["MOD_DATA"] += [page]
+                    suspicious_pages["count"] += 1
 
-        if len(suspicious_areas) > 0:
+        # classify MOD_RODATA areas
+        for area in execmem_areas["MOD_RODATA"]:
+            for page in range(area[0], area[1], 0x1000):
+                # invalid page
+                if not layer.is_valid(page, length=0x1000):
+                    continue
+                if all(page not in range(r[0], r[1]) for r in module_info["ranges"]):
+                    suspicious_pages["MOD_RODATA"] += [page]
+                    suspicious_pages["count"] += 1
+
+        return
+
+    def es_report(self, layer, module_info, ftrace_functions_info, ftrace_ops_info, suspicious_pages):
+
+        report = []
+        report += ["=== LOADED MODULES ==="]
+        report += [', '.join(module_info['names'])]
+        report += [""]
+        report += ["=== TRACED FUNCTIONS ==="]
+        for tf in ftrace_functions_info:
+            report += [f"{tf['name']} ip={hex(tf['ip'])}"]
+            op_count = 0
+            for op in ftrace_ops_info:
+                if tf['ip'] in op['traced_ips']:
+                    report += [f"  callback[{op_count}]={hex(op['callback'])}"]
+                    report += [f"  trampoline[{op_count}]={hex(op['trampoline'])} size={op['trampoline_size']}"]
+                    if op['direct_call']:
+                        report += [f"  direct_call[{op_count}]={hex(op['direct_call'])}"]
+                    op_count += 1
+        
+        report += [""]
+        report += ["=== SUSPICIOUS PAGES ==="]
+        for page in suspicious_pages["TEXT"]:
+            report += [f"TEXT         {hex(page)}"]
+        for page in suspicious_pages["BPF"]:
+            report += [f"BPF          {hex(page)}"]
+        for page in suspicious_pages["MOD_DATA"]:
+            report += [f"MOD_DATA     {hex(page)}"]
+        for page in suspicious_pages["MOD_RODATA"]:
+            report += [f"MOD_RODATA   {hex(page)}"]
+
+        # write report
+        report_path = self.config.get("report-path") or "/tmp/execmem_scan_report.txt"
+        with open(report_path, 'w') as f:
+            f.write('\n'.join(report))
+
+        # dump suspicious pages
+        if suspicious_pages["count"] > 0:
             dump_dir = self.config.get("dump-dir", None)
-            for area, addresses in suspicious_areas.items():
-                yield [1, "area", f"{hex(area[0])}-{hex(area[1])}"]
-                for addr in addresses:
-                    yield [2, "suspicious page", hex(addr)]
-                    if dump_dir:
-                        self.dump_page(layer, addr, dump_dir)
+            if dump_dir:
+                Path(dump_dir).mkdir(parents=True, exist_ok=True)
+                for page in suspicious_pages["TEXT"]:
+                    self.dump_page(layer, page, dump_dir)
+                for page in suspicious_pages["BPF"]:
+                    self.dump_page(layer, page, dump_dir)
+                for page in suspicious_pages["MOD_DATA"]:
+                    self.dump_page(layer, page, dump_dir)
+                for page in suspicious_pages["MOD_RODATA"]:
+                    self.dump_page(layer, page, dump_dir)
 
-        if len(extra_artifacts) > 0:
-            for key in extra_artifacts:
-                for artifact in extra_artifacts[key]:
-                    yield [1, artifact[0], artifact[1]]
-
+        return
 
     def _generator(self):
 
@@ -361,7 +414,61 @@ class ModulesVmalloc(interfaces.plugins.PluginInterface):
         layer = self.context.layers[kernel.layer_name]
         symtab = kernel.symbol_table_name
 
-        yield from ((level, (obj, count)) for level, obj, count in self.execmem_scan(kernel, layer, symtab))
+        execmem_areas = {
+            "TEXT":       [],
+            "BPF":        [],
+            "MOD_DATA":   [],
+            "MOD_RODATA": []
+        }
+
+        module_info = {
+            "names":  [],
+            "ranges": []
+        }
+
+        ftrace_functions_info = []
+        ftrace_ops_info = []
+
+        suspicious_pages = {
+            "TEXT":       [],
+            "BPF":        [],
+            "MOD_DATA":   [],
+            "MOD_RODATA": [],
+            "count":      0
+        }
+        
+        vollog.info("[execmem_scan] starting scan")
+
+        self.vmap_enum(kernel, layer, symtab, execmem_areas)
+        vollog.info("[execmem_scan] vmap_enum completed")
+
+        self.module_enum(kernel, layer, module_info)
+        yield (0, (str(len(module_info['names'])), "loaded modules"))
+        vollog.info("[execmem_scan] module_enum completed")
+
+        self.ftrace_enum(kernel, layer, ftrace_functions_info, ftrace_ops_info)
+        yield (0, (str(len(ftrace_functions_info)), "traced functions"))
+        vollog.info("[execmem_scan] ftrace_enum completed")
+
+        # self.kprobe_enum()
+        # vollog.info("[execmem_scan] kprobe_enum completed")
+
+        # self.bpf_enum()
+        # vollog.info("[execmem_scan] bpf_enum completed")
+
+        self.es_classify(layer, execmem_areas, module_info, ftrace_ops_info, suspicious_pages)
+        yield (0, (str(suspicious_pages["count"]), "suspicious pages"))
+        yield (1, (str(len(suspicious_pages["TEXT"])), "suspicious TEXT pages"))
+        yield (1, (str(len(suspicious_pages["BPF"])), "suspicious BPF pages"))
+        yield (1, (str(len(suspicious_pages["MOD_DATA"])), "suspicious MOD_DATA pages"))
+        yield (1, (str(len(suspicious_pages["MOD_RODATA"])), "suspicious MOD_RODATA pages"))
+        vollog.info("[execmem_scan] es_classify completed")
+        
+        self.es_report(layer, module_info, ftrace_functions_info, ftrace_ops_info, suspicious_pages)
+        vollog.info("[execmem_scan] es_report completed")
+
+        vollog.info("[execmem_scan] scan_completed")
+
 
     def run(self):
         return renderers.TreeGrid(
