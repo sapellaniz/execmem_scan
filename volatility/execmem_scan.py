@@ -219,56 +219,84 @@ class ExecmemScan(interfaces.plugins.PluginInterface):
                     continue
 
                 isf_ip = ip & 0xFFFFFFFFFFFF
-                matches = self.context.symbol_space.get_symbols_by_location(
-                    offset=isf_ip,
-                    size=0,
-                    table_name=kernel.symbol_table_name,
-                )
-                symbols = [match.split("!", 1)[-1] for match in list(matches)]
-                if len(symbols) == 0:
-                    symbol = "UNKNOWN"
-                elif len(symbols) == 1:
-                    symbol = symbols[0]
-                elif len(symbols) > 1:
-                    symbol = '|'.join(symbols)
 
                 traced_function = {
                     "ip": ip,
-                    "name": symbol
+                    "name": self._sym(kernel, isf_ip)
                 }
                 ftrace_functions_info += [traced_function]
 
         return
 
-    def kprobe_enum(self, kernel, layer, symtab):
+    def kprobe_enum(self, kernel, layer, symtab, kprobe_info):
+        # static struct hlist_head kprobe_table[KPROBE_TABLE_SIZE];
+        kprobe_table = kernel.object_from_symbol("kprobe_table")
+        hlist_offset = kernel.get_type("kprobe").relative_child_offset("hlist")
+        list_offset = kernel.get_type("kprobe").relative_child_offset("list")
+        krp_offset = kernel.get_type("kretprobe").relative_child_offset("kp")
 
-        kprobe_pages = []
-        kprobe_count = 0
+        aggr_addr = (
+            kernel.offset + kernel.get_symbol("aggr_pre_handler").address
+            if kernel.has_symbol("aggr_pre_handler")
+            else 0
+        )
+        kret_addr = (
+            kernel.offset + kernel.get_symbol("pre_handler_kretprobe").address
+            if kernel.has_symbol("pre_handler_kretprobe")
+            else 0
+        )
 
-        kprobe_insn_cache = kernel.object_from_symbol("kprobe_insn_slots")
-        kprobe_optinsn_cache = kernel.object_from_symbol("kprobe_optinsn_slots")
+        probes = []
 
-        for cache in [kprobe_insn_cache, kprobe_optinsn_cache]:
-            pages_head = cache.pages.cast("list_head")
-            symbol_type = f"{symtab}{constants.BANG}kprobe_insn_page"
-            for page in pages_head.to_list(symbol_type=symbol_type, member="list"):
-                kprobe_pages += [layer.canonicalize(int(page.insns))]
-                print(f"{hex(layer.canonicalize(int(page.insns)))=}")
-                kprobe_count += 1
+        # 1. Walk kprobe_table buckets (hlist)
+        for head in kprobe_table:
+            node_ptr = int(head.first)
+            while node_ptr != 0:
+                node_addr = layer.canonicalize(node_ptr)
+                kp = kernel.object("kprobe", offset=node_addr - hlist_offset, absolute=True)
 
-        kprobe_ftrace_ops = kernel.object_from_symbol("kprobe_ftrace_ops")
-        kprobe_ipmodify_ops = kernel.object_from_symbol("kprobe_ipmodify_ops")
+                # 2. Unpack aggregator list_head if multiple probes share an address
+                if int(kp.pre_handler) == aggr_addr:
+                    head_addr = layer.canonicalize(int(kp.list.vol.offset))
+                    curr_ptr = int(kp.list.next)
+                    while curr_ptr != 0 and layer.canonicalize(curr_ptr) != head_addr:
+                        curr_addr = layer.canonicalize(curr_ptr)
+                        probes.append(
+                            kernel.object("kprobe", offset=curr_addr - list_offset, absolute=True)
+                        )
+                        curr_node = kernel.object("list_head", offset=curr_addr, absolute=True)
+                        curr_ptr = int(curr_node.next)
+                else:
+                    probes.append(kp)
 
-        for ops in [kprobe_ftrace_ops, kprobe_ipmodify_ops]:
-            current_ops = ops
-            while current_ops != 0:
-                if current_ops.trampoline_size > 0:
-                    kprobe_pages += [current_ops.trampoline]
-                    kprobe_count += 1
+                node = kernel.object("hlist_node", offset=node_addr, absolute=True)
+                node_ptr = int(node.next)
 
-                current_ops = current_ops.next
+        # 3. Resolve symbols & detect kretprobes
+        for kp in probes:
+            probe_type = "kprobe"
+            pre_addr = int(kp.pre_handler)
+            ret_sym = "-"
 
-        return kprobe_pages, kprobe_count
+            if pre_addr == kret_addr:
+                probe_type = "kretprobe"
+                krp = kernel.object(
+                    "kretprobe",
+                    offset=layer.canonicalize(int(kp.vol.offset)) - krp_offset,
+                    absolute=True,
+                )
+                pre_addr = int(krp.entry_handler)
+                ret_sym = self._sym(kernel, int(krp.handler))
+
+            kprobe = {
+                "type": probe_type,
+                "probed_func_ip": layer.canonicalize(int(kp.addr)),
+                "probed_func_name": self._sym(kernel, int(kp.addr)),
+                "offset": int(kp.offset),
+                "pre_handler": layer.canonicalize(int(kp.pre_handler)),
+                "post_handler": layer.canonicalize(int(kp.post_handler))
+            }
+            kprobe_info += [kprobe]
 
     def bpf_enum(self, kernel, layer):
 
@@ -300,7 +328,7 @@ class ExecmemScan(interfaces.plugins.PluginInterface):
 
         return bpf_prog_addresses, bpf_prog_count
 
-    def es_classify(self, layer, execmem_areas, module_info, ftrace_ops_info, suspicious_pages):
+    def es_classify(self, layer, execmem_areas, module_info, ftrace_ops_info, kprobe_info, suspicious_pages):
 
         # classify TEXT areas
         for area in execmem_areas["TEXT"]:
@@ -320,6 +348,14 @@ class ExecmemScan(interfaces.plugins.PluginInterface):
                     or (page <= op["direct_call"] < (page+0x1000))
                     or (page < op["trampoline"] + op["trampoline_size"] and op["trampoline"] < (page+0x1000))
                     for op in ftrace_ops_info
+                ):
+                    continue
+
+                # belongs to kprobe
+                if any(
+                    (page <= kp["pre_handler"] < (page+0x1000))
+                    or (page <= kp["post_handler"] < (page+0x1000))
+                    for kp in kprobe_info
                 ):
                     continue
 
@@ -358,11 +394,12 @@ class ExecmemScan(interfaces.plugins.PluginInterface):
 
         return
 
-    def es_report(self, layer, module_info, ftrace_functions_info, ftrace_ops_info, suspicious_pages):
+    def es_report(self, layer, module_info, ftrace_functions_info, ftrace_ops_info, kprobe_info, suspicious_pages):
 
         report = []
         report += ["=== LOADED MODULES ==="]
         report += [', '.join(module_info['names'])]
+
         report += [""]
         report += ["=== TRACED FUNCTIONS ==="]
         for tf in ftrace_functions_info:
@@ -375,6 +412,14 @@ class ExecmemScan(interfaces.plugins.PluginInterface):
                     if op['direct_call']:
                         report += [f"  direct_call[{op_count}]={hex(op['direct_call'])}"]
                     op_count += 1
+
+        report += [""]
+        report += ["=== PROBED FUNCTIONS ==="]
+        for kp in kprobe_info:
+            report += [f"{kp['probed_func_name']} ip={hex(kp['probed_func_ip'])}+{hex(kp['offset'])}"]
+            report += [f"  type={kp['type']}"]
+            report += [f"  pre_handler={hex(kp['pre_handler'])}"]
+            report += [f"  post_handler={hex(kp['post_handler'])}"]
         
         report += [""]
         report += ["=== SUSPICIOUS PAGES ==="]
@@ -429,6 +474,8 @@ class ExecmemScan(interfaces.plugins.PluginInterface):
         ftrace_functions_info = []
         ftrace_ops_info = []
 
+        kprobe_info = []
+
         suspicious_pages = {
             "TEXT":       [],
             "BPF":        [],
@@ -450,13 +497,14 @@ class ExecmemScan(interfaces.plugins.PluginInterface):
         yield (0, (str(len(ftrace_functions_info)), "traced functions"))
         vollog.info("[execmem_scan] ftrace_enum completed")
 
-        # self.kprobe_enum()
-        # vollog.info("[execmem_scan] kprobe_enum completed")
+        self.kprobe_enum(kernel, layer, symtab, kprobe_info)
+        yield (0, (str(len(kprobe_info)), "probed functions"))
+        vollog.info("[execmem_scan] kprobe_enum completed")
 
         # self.bpf_enum()
         # vollog.info("[execmem_scan] bpf_enum completed")
 
-        self.es_classify(layer, execmem_areas, module_info, ftrace_ops_info, suspicious_pages)
+        self.es_classify(layer, execmem_areas, module_info, ftrace_ops_info, kprobe_info, suspicious_pages)
         yield (0, (str(suspicious_pages["count"]), "suspicious pages"))
         yield (1, (str(len(suspicious_pages["TEXT"])), "suspicious TEXT pages"))
         yield (1, (str(len(suspicious_pages["BPF"])), "suspicious BPF pages"))
@@ -464,7 +512,7 @@ class ExecmemScan(interfaces.plugins.PluginInterface):
         yield (1, (str(len(suspicious_pages["MOD_RODATA"])), "suspicious MOD_RODATA pages"))
         vollog.info("[execmem_scan] es_classify completed")
         
-        self.es_report(layer, module_info, ftrace_functions_info, ftrace_ops_info, suspicious_pages)
+        self.es_report(layer, module_info, ftrace_functions_info, ftrace_ops_info, kprobe_info, suspicious_pages)
         vollog.info("[execmem_scan] es_report completed")
 
         vollog.info("[execmem_scan] scan_completed")
