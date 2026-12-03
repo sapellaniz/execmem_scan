@@ -1,13 +1,5 @@
 #include "ftrace_enum.h"
 
-typedef char *(*kallsyms_lookup_fn)(
-    unsigned long addr,
-    unsigned long *symbolsize,
-    unsigned long *offset,
-    char **modname,
-    char *name
-);
-
 static int ftrace_ops_populate(struct ftrace_ops_info *info,
                                struct ftrace_ops *ops);
 
@@ -47,28 +39,6 @@ static int ftrace_hash_enum(
 static int traced_functions_populate(
     struct ftrace_ops_info_array *ops_result,
     struct traced_function_info_array *functions_result);
-
-static char *ftrace_symbol_name(unsigned long ip)
-{
-    kallsyms_lookup_fn lookup;
-    char namebuf[KSYM_NAME_LEN];
-    char *modname = NULL;
-    char *name;
-    unsigned long symbolsize = 0;
-    unsigned long offset = 0;
-
-    lookup = (kallsyms_lookup_fn)resolve_symbol("kallsyms_lookup");
-
-    if (!lookup)
-        return NULL;
-
-    name = lookup(ip, &symbolsize, &offset, &modname, namebuf);
-
-    if (!name)
-        return NULL;
-
-    return kstrdup(name, GFP_KERNEL);
-}
 
 static struct ftrace_ops_info *
 ftrace_ops_find(struct ftrace_ops_info_array *result,
@@ -208,7 +178,7 @@ static int traced_function_add(
     memset(function, 0, sizeof(*function));
 
     function->ip = ip;
-    function->name = ftrace_symbol_name(ip);
+    function->name = resolve_symbol_name(ip);
 
     result->count++;
 
@@ -470,7 +440,6 @@ void free_ftrace_info(
         for (i = 0; i < functions_result->count; i++) {
             kfree(functions_result->functions[i].name);
             kfree(functions_result->functions[i].callbacks);
-	    kfree(functions_result->functions[i].name);
         }
 
         kfree(functions_result->functions);

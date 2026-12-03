@@ -141,6 +141,46 @@ static int report_ftrace(struct file *file, loff_t *pos,
     return 0;
 }
 
+static int report_kprobe(struct file *file, loff_t *pos,
+                             const struct kprobe_info_array *result)
+{
+    int ret;
+    char *kprobe_type;
+
+    if (!file || !pos || !result)
+        return -EINVAL;
+
+    ret = report_write(file, pos, "\n=== PROBED FUNCTIONS ===\n");
+    if (ret)
+        return ret;
+
+    for (int i = 0; i < result->count; i++) {
+        const struct kprobe_info *kp =
+            &result->kprobes[i];
+	
+	if (kp->type == 0)
+	    kprobe_type = "kprobe";
+	else if (kp->type == 1)
+	    kprobe_type = "kretprobe";
+
+        ret = report_write(file, pos,
+            "%s ip=0x%016lx+%lx\n"
+	    "  type=%s\n"
+	    "  pre_handler=%lx\n"
+	    "  post_handler=%lx\n",
+            kp->probed_func_name,
+            kp->probed_func_ip,
+	    kp->offset,
+	    kprobe_type,
+	    kp->pre_handler,
+	    kp->post_handler);
+        if (ret)
+            return ret;
+    }
+
+    return 0;
+}
+
 static int report_suspicious_pages(struct file *file, loff_t *pos,
                              const struct suspicious_page_array *result)
 {
@@ -166,6 +206,7 @@ static int report_suspicious_pages(struct file *file, loff_t *pos,
 static void report_summary(
         const struct module_info_array *module_info,
         const struct traced_function_info_array *ftrace_functions_info,
+	const struct kprobe_info_array *kprobe_info,
         const struct suspicious_page_array *suspicious_pages)
 {
     unsigned int text = 0;
@@ -200,6 +241,7 @@ static void report_summary(
     pr_info("=== [execmem_scan] ===\n"
 	    "- %u modules loaded\n"
 	    "- %u traced functions\n"
+	    "- %u probed functions\n"
 	    "- %u suspicious pages\n"
 	    "  - TEXT pages %u\n"
 	    "  - BPF pages %u\n"
@@ -208,6 +250,7 @@ static void report_summary(
 	    "===================\n",
 	    module_info->count,
 	    ftrace_functions_info->count,
+	    kprobe_info->count,
 	    suspicious_pages->count,
 	    text,
 	    bpf,
@@ -219,6 +262,7 @@ int execmem_scan_report(
         const struct module_info_array *module_info,
         const struct ftrace_ops_info_array *ftrace_ops_info,
 	const struct traced_function_info_array *ftrace_functions_info,
+	const struct kprobe_info_array *kprobe_info,
         const struct suspicious_page_array *suspicious_pages)
 {
     struct file *file;
@@ -234,7 +278,7 @@ int execmem_scan_report(
         return -EINVAL;
 
     /* Print summary to dmesg. */
-    report_summary(module_info, ftrace_functions_info, suspicious_pages);
+    report_summary(module_info, ftrace_functions_info, kprobe_info, suspicious_pages);
 
     /* Create/truncate report file. */
     file = filp_open(REPORT_PATH,
@@ -256,6 +300,11 @@ int execmem_scan_report(
     err = report_ftrace(file, &pos, ftrace_ops_info, ftrace_functions_info);
     if (err)
         goto out;
+
+    err = report_kprobe(file, &pos, kprobe_info);
+    if (err)
+        goto out;
+
 
     err = report_suspicious_pages(file, &pos, suspicious_pages);
 

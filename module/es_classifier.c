@@ -46,12 +46,11 @@ static bool belongs_to_ftrace(
     unsigned long page_end = page_start + PAGE_SIZE;
     unsigned long trampoline_end;
     struct ftrace_ops_info *ops;
-    unsigned int i;
 
     if (!ops_result)
         return false;
 
-    for (i = 0; i < ops_result->count; i++) {
+    for (int i = 0; i < ops_result->count; i++) {
         ops = &ops_result->ops[i];
 
         /* Check whether callback falls inside the page. */
@@ -71,6 +70,32 @@ static bool belongs_to_ftrace(
             return true;
     }
 
+    return false;
+}
+
+static bool belongs_to_kprobe(
+    unsigned long page_start,
+    const struct kprobe_info_array *kp_array)
+{
+    unsigned long page_end = page_start + PAGE_SIZE;
+    struct kprobe_info kp;
+
+    if (!kp_array)
+	return false;
+
+    for (int i = 0; i < kp_array->count; i++) {
+	kp = kp_array->kprobes[i];
+
+        /* Check whether pre_handler falls inside the page. */
+        if (kp.pre_handler >= page_start &&
+            kp.pre_handler < page_end)
+            return true;
+
+        /* Check whether post_handler falls inside the page. */
+        if (kp.post_handler >= page_start &&
+            kp.post_handler < page_end)
+            return true;
+    }
     return false;
 }
 
@@ -106,6 +131,7 @@ static int classify_ranges(
     enum suspicious_type type,
     const struct module_info_array *module_info,
     const struct ftrace_ops_info_array *ftrace_info,
+    const struct kprobe_info_array *kprobe_info,
     struct suspicious_page_array *result)
 {
     size_t i;
@@ -125,6 +151,9 @@ static int classify_ranges(
             
 	    if (belongs_to_ftrace(addr, ftrace_info))
                 continue;
+            
+	    if (belongs_to_kprobe(addr, kprobe_info))
+                continue;
 
             ret = add_suspicious_page(result, addr, type);
             if (ret)
@@ -139,6 +168,7 @@ int es_classify(
     const struct areas *areas,
     const struct module_info_array *module_info,
     const struct ftrace_ops_info_array *ftrace_info,
+    const struct kprobe_info_array *kprobe_info,
     struct suspicious_page_array *result)
 {
     int ret;
@@ -149,7 +179,7 @@ int es_classify(
     result->pages = NULL;
     result->count = 0;
 
-    ret = classify_ranges(&areas->text, SUSPICIOUS_TEXT, module_info, ftrace_info, result);
+    ret = classify_ranges(&areas->text, SUSPICIOUS_TEXT, module_info, ftrace_info, kprobe_info, result);
     if (ret)
         goto error;
 
@@ -159,11 +189,11 @@ int es_classify(
         goto error;
     */
 
-    ret = classify_ranges(&areas->mod_data, SUSPICIOUS_MOD_DATA, module_info, ftrace_info, result);
+    ret = classify_ranges(&areas->mod_data, SUSPICIOUS_MOD_DATA, module_info, ftrace_info, kprobe_info, result);
     if (ret)
         goto error;
 
-    ret = classify_ranges(&areas->mod_rodata, SUSPICIOUS_MOD_RODATA, module_info, ftrace_info, result);
+    ret = classify_ranges(&areas->mod_rodata, SUSPICIOUS_MOD_RODATA, module_info, ftrace_info, kprobe_info, result);
     if (ret)
         goto error;
 

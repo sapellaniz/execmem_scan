@@ -1,6 +1,7 @@
 #include "vmap_enum.h"
 #include "module_enum.h"
 #include "ftrace_enum.h"
+#include "kprobe_enum.h"
 #include "es_classifier.h"
 #include "es_reporter.h"
 
@@ -8,6 +9,7 @@ struct areas execmem_areas;
 struct module_info_array module_info;
 struct ftrace_ops_info_array ftrace_ops_info;
 struct traced_function_info_array ftrace_functions_info;
+struct kprobe_info_array kprobe_info;
 struct suspicious_page_array suspicious_pages;
 
 static int __init execmem_scan_init(void)
@@ -34,13 +36,19 @@ static int __init execmem_scan_init(void)
     
     pr_info("[execmem_scan] ftrace enum completed\n");
 
-    err = es_classify(&execmem_areas, &module_info, &ftrace_ops_info, &suspicious_pages);
+    err = kprobe_enum(&kprobe_info);
+    if (err != 0)
+	return err;
+
+    pr_info("[execmem_scan] kprobe enum completed\n");
+
+    err = es_classify(&execmem_areas, &module_info, &ftrace_ops_info, &kprobe_info, &suspicious_pages);
     if (err != 0)
 	return err;
     
     pr_info("[execmem_scan] es_classify completed\n");
     
-    err = execmem_scan_report(&module_info, &ftrace_ops_info, &ftrace_functions_info, &suspicious_pages);
+    err = execmem_scan_report(&module_info, &ftrace_ops_info, &ftrace_functions_info, &kprobe_info, &suspicious_pages);
     if (err != 0)
 	return err;
     
@@ -56,6 +64,7 @@ static void __exit execmem_scan_exit(void)
     free_execmem_areas(&execmem_areas);
     free_module_info(&module_info);
     free_ftrace_info(&ftrace_ops_info, &ftrace_functions_info);
+    free_kprobe_info(&kprobe_info);
     free_suspicious_pages(&suspicious_pages);
     pr_info("[execmem_scan] unloaded\n");
 }

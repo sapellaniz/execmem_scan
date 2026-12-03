@@ -102,6 +102,7 @@ execmem_scan/
 │   ├── vmap_enum.c
 │   ├── module_enum.c
 │   ├── ftrace_enum.c
+│   ├── kprobe_enum.c
 │   ├── es_classifier.c
 │   ├── es_reporter.c
 │   └── include/
@@ -109,12 +110,14 @@ execmem_scan/
 │       ├── vmap_enum.h
 │       ├── module_enum.h
 │       ├── ftrace_enum.h
+│       ├── kprobe_enum.h
 │       ├── es_classifier.h
 │       └── es_reporter.h
 └── docs/
     ├── vmap_enum.md
     ├── module_enum.md
     ├── ftrace_enum.md
+    ├── kprobe_enum.md
     ├── es_classifier.md
     ├── es_reporter.md
     ├── execmem_scan_volatility.md

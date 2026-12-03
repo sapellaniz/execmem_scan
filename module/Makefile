@@ -5,9 +5,9 @@ execmem_scan-y := main.o \
                   vmap_enum.o \
                   module_enum.o \
                   ftrace_enum.o \
+                  kprobe_enum.o \
                   es_classifier.o \
 		  es_reporter.o
-                  #free.o
 
 ccflags-y += -I$(src)/include
 
